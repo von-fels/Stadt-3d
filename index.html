@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stadtmodell 3D – Gütersloh Prototyp</title>
+
+<!-- Leaflet styles and script loaded from local assets for offline use -->
+<link rel="stylesheet" href="prototype_project_assets_leaflet_leaflet.css" />
+<script src="prototype_project_assets_leaflet_leaflet.js"></script>
+
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --muted:#9aa4b2; --text:#ecf0f1;
+    --green:#42b883; --water:#3da5ff; --bgray:#cfd6df;
+  }
+  *{box-sizing:border-box}
+  body{margin:0; font-family:system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, 'Helvetica Neue', Arial, sans-serif; background:#0b0d12; color:var(--text)}
+  header{padding:14px 16px; background:#0f1115; border-bottom:1px solid #242b3d; position:sticky; top:0; z-index:10}
+  header h1{margin:0; font-size:1.05rem; font-weight:700}
+  .container{max-width:1200px; margin:0 auto; padding:14px 16px}
+  #map{width:100%; height:420px; border:1px solid #242b3d; border-radius:12px; overflow:hidden}
+  .selecting #map{cursor:crosshair}
+  #controls{display:flex; gap:10px; align-items:center; margin:10px 0 0 0; flex-wrap:wrap}
+  .pill{background:#121827; border:1px solid #1f2740; border-radius:999px; padding:8px 12px; color:#cbd5e1; font-size:.9rem}
+  .btn{background:linear-gradient(180deg,#2e6bd8,#1f4fb0); border:none; color:white; padding:10px 12px; border-radius:10px; font-weight:600; cursor:pointer}
+  #status{font-size:.9rem; color:#a9b4c6}
+  #viewer{width:100%; height:560px; border:1px solid #242b3d; border-radius:12px; background:#0b0f1d; margin-top:14px}
+  .legend{font-size:.85rem; color:#a9b4c6; margin-top:8px}
+  .hint{font-size:.85rem; color:#94a3b8}
+</style>
+</head>
+<body>
+<header>
+  <h1>Stadtmodell-Konfigurator • Gütersloh (OSM ➜ 3D Vorschau)</h1>
+</header>
+<div class="container">
+  <div id="map"></div>
+  <div id="controls">
+    <div class="pill">Ziehe ein Rechteck, um den Kartenausschnitt zu wählen. Danach „Daten laden“.</div>
+    <button id="loadBtn" class="btn">Daten laden & 3D aktualisieren</button>
+    <div id="status">Bereit.</div>
+  </div>
+  <div id="viewer"></div>
+  <div class="legend">Farben: Gebäude = grau (leicht variiert), Natur = grün, Wasser = blau. Relief: sehr dezent simuliert.</div>
+  <p class="hint">Hinweis: Overpass API braucht Internet. Bei sehr großen Ausschnitten kann der Request länger dauern.</p>
+</div>
+<!-- Load Three.js and OrbitControls from local assets for offline use -->
+<script src="prototype_project_assets_three.min.js"></script>
+<script src="prototype_project_assets_OrbitControls.global.js"></script>
+<script>
+  // Three.js is loaded into the global `THREE` object and OrbitControls is
+  // defined globally by OrbitControls.global.js.  We no longer import modules here.
+
+  // ---------------------- Utility: Projection (Web Mercator) ----------------------
+  const R = 6378137;
+  function project(lon, lat){
+    // Projektion Web Mercator
+
+    const x = R * (lon * Math.PI/180);
+    const y = R * Math.log(Math.tan(Math.PI/4 + (lat * Math.PI/180)/2));
+    return [x,y];
+  }
+
+
+  function unproject(x, y){
+    const lon = (x / R) * (180/Math.PI);
+    const lat = (2 * Math.atan(Math.exp(y / R)) - Math.PI/2) * (180/Math.PI);
+    return [lon, lat];
+  }
+    
+  // ---------------------- Minimal Perlin ----------------------
+  const Perlin = (function(){
+    const p = new Uint8Array(512);
+    for(let i=0;i<256;i++) p[i]=i;
+    for(let i=255;i>0;i--){ const j = Math.floor(Math.random()*(i+1)); [p[i],p[j]]=[p[j],p[i]]; }
+    for(let i=0;i<256;i++) p[256+i]=p[i];
+    function fade(t){return t*t*t*(t*(t*6-15)+10);}
+    function lerp(t,a,b){return a+t*(b-a);}
+    function grad(hash,x,y){ const h=hash&3; const u=h<2?x:y; const v=h<2?y:x; return ((h&1)?-u:u)+((h&2)?-2*v:2*v); }
+    return {
+      noise(x,y){
+        const X = Math.floor(x)&255, Y = Math.floor(y)&255;
+        x-=Math.floor(x); y-=Math.floor(y);
+        const u=fade(x), v=fade(y);
+        const aa=p[p[X]+Y], ab=p[p[X]+Y+1], ba=p[p[X+1]+Y], bb=p[p[X+1]+Y+1];
+        return lerp(v, lerp(u, grad(aa,x,y), grad(ba,x-1,y)), lerp(u, grad(ab,x,y-1), grad(bb,x-1,y-1)));
+      }
+    };
+  })();
+
+  // ---------------------- Leaflet Karte + Draw ----------------------
+  const map = L.map('map', { zoomControl:true, attributionControl:true }).setView([51.904, 8.378], 15);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom:19, attribution:'&copy; OpenStreetMap-Mitwirkende' }).addTo(map);
+
+  const buildingsLayer = L.geoJSON(null,{style:{color:'#9aa3ad',weight:1,fillColor:'#9aa3ad',fillOpacity:0.6}}).addTo(map);
+  const greenLayer     = L.geoJSON(null,{style:{color:'#5bbd8a',weight:1,fillColor:'#5bbd8a',fillOpacity:0.45}}).addTo(map);
+  const waterLayer     = L.geoJSON(null,{style:{color:'#3da5ff',weight:1,fillColor:'#3da5ff',fillOpacity:0.45}}).addTo(map);
+
+  // Set up an initial bounding box for Gütersloh Innenstadt.  Without the
+  // Leaflet.Draw plugin we implement a very simple drag‑to‑select rectangle
+  // ourselves.  The user can click and drag on the map to define a new
+  // bounding box.  While dragging, map panning is temporarily disabled.
+  const startBounds = L.latLngBounds([51.900, 8.365], [51.910, 8.385]);
+  let bboxRect = L.rectangle(toSquareBounds(startBounds), { color: '#2e6bd8', weight: 1, fillOpacity: 0.05 }).addTo(map);
+  map.fitBounds(startBounds.pad(0.2));
+
+  let isSelecting = false;
+  let selectStart = null;
+
+  
+  // Hilfsfunktion: macht aus Bounds ein Quadrat (Meter-basiert, zentriert)
+  function toSquareBounds(bounds){
+    const sw = bounds.getSouthWest();
+    const ne = bounds.getNorthEast();
+    const [x1,y1] = project(sw.lng, sw.lat);
+    const [x2,y2] = project(ne.lng, ne.lat);
+    let w = Math.abs(x2-x1), h = Math.abs(y2-y1);
+    const size = Math.max(w,h);
+    const cx = (x1+x2)/2, cy = (y1+y2)/2;
+    const x1s = cx - size/2, x2s = cx + size/2;
+    const y1s = cy - size/2, y2s = cy + size/2;
+    const [lng1,lat1] = unproject(x1s, y1s);
+    const [lng2,lat2] = unproject(x2s, y2s);
+    return L.latLngBounds([lat1,lng1],[lat2,lng2]);
+  }
+    
+  // Begin drawing a new rectangle on mousedown (left click).
+  map.on('mousedown', function(e) {
+    if(e.originalEvent) { L.DomEvent.stop(e.originalEvent); }
+    document.body.classList.add('selecting');
+    if (e.originalEvent.button !== 0) return; // only react to left mouse button
+    isSelecting = true;
+    selectStart = e.latlng;
+    // Remove existing rectangle if present
+    if (bboxRect) {
+      map.removeLayer(bboxRect);
+    }
+    bboxRect = L.rectangle(L.latLngBounds(selectStart, selectStart), {
+      color: '#2e6bd8',
+      weight: 1,
+      fillOpacity: 0.05
+    }).addTo(map);
+    // Disable map dragging to prevent panning while drawing
+    map.dragging.disable();
+  });
+
+  // Update rectangle bounds as the mouse moves
+  map.on('mousemove', function(e) {
+    if(e.originalEvent) { L.DomEvent.stop(e.originalEvent); }
+    if (!isSelecting || !bboxRect) return;
+    bboxRect.setBounds(toSquareBounds(L.latLngBounds(selectStart, e.latlng)));
+  });
+
+  // Finish drawing when the mouse button is released
+  function finishSelection() {
+    document.body.classList.remove('selecting');
+    if (isSelecting) {
+      isSelecting = false;
+      map.dragging.enable();
+    }
+  }
+  document.addEventListener('mouseup', finishSelection);
+  map.on('mouseup', finishSelection);
+  map.on('mouseout', function() {
+    // If the pointer leaves the map container during selection, finalize it
+    finishSelection();
+  });
+
+  const statusEl = document.getElementById('status');
+
+  function elementsToGeoJSON(oj){
+    const feats=[];
+    for(const el of (oj.elements||[])){
+      if(!el.geometry || el.geometry.length<3) continue;
+      const coords = el.geometry.map(p=>[p.lon,p.lat]);
+      const closed = coords.length>3 && coords[0][0]===coords.at(-1)[0] && coords[0][1]===coords.at(-1)[1];
+      const geom = closed ? {type:'Polygon',coordinates:[coords]} : {type:'LineString',coordinates:coords};
+      feats.push({type:'Feature',properties:el.tags||{},geometry:geom,id:el.id});
+    }
+    return {type:'FeatureCollection',features:feats};
+  }
+
+  // ---------------------- Three.js Scene ----------------------
+  let renderer, scene, camera, controls, terrainMesh;
+  let buildingGroup, greenGroup, waterGroup;
+
+  const viewEl = document.getElementById('viewer');
+  initThree(); animate();
+
+  function initThree(){
+    renderer = new THREE.WebGLRenderer({antialias:true});
+    renderer.setSize(viewEl.clientWidth, viewEl.clientHeight);
+    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio||1));
+    viewEl.appendChild(renderer.domElement);
+
+    scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0f1d);
+
+    camera = new THREE.PerspectiveCamera(55, viewEl.clientWidth/viewEl.clientHeight, 0.1, 200000);
+    camera.position.set(0,250,350);
+
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.target.set(0,0,0);
+
+    scene.add(new THREE.AmbientLight(0xffffff,0.7));
+    const dir = new THREE.DirectionalLight(0xffffff,0.7); dir.position.set(200,300,200); scene.add(dir);
+
+    buildingGroup = new THREE.Group();
+    greenGroup = new THREE.Group();
+    waterGroup = new THREE.Group();
+    scene.add(buildingGroup, greenGroup, waterGroup);
+
+    window.addEventListener('resize', ()=>{
+      const w=viewEl.clientWidth, h=viewEl.clientHeight;
+      camera.aspect=w/h; camera.updateProjectionMatrix();
+      renderer.setSize(w,h);
+    });
+  }
+
+  function animate(){ requestAnimationFrame(animate); controls.update(); renderer.render(scene,camera); }
+
+  function randGray(seed){ const r=Math.abs(Math.sin((seed||1)*43758.5453)); const v=0.55+r*0.18; return new THREE.Color(v,v,v); }
+
+  function buildSceneFromData(geoB, geoG, geoW, bbox){
+    for(const grp of [buildingGroup,greenGroup,waterGroup]){ while(grp.children.length) grp.remove(grp.children[0]); }
+    if(terrainMesh){ scene.remove(terrainMesh); terrainMesh.geometry.dispose(); }
+
+    const [south,west,north,east] = bbox;
+    const centerLat=(south+north)/2, centerLon=(west+east)/2;
+    const [ox,oy] = project(centerLon,centerLat);
+
+    const [swx,swy]=project(west,south), [nex,ney]=project(east,north);
+    const wMeters=Math.abs(nex-swx), hMeters=Math.abs(ney-swy);
+
+    const segs=80;
+    const plane=new THREE.PlaneGeometry(wMeters,hMeters,segs,segs);
+    plane.rotateX(-Math.PI/2);
+    const vert=plane.attributes.position;
+    const noiseScale=1/250, amp=0.6;
+    for(let i=0;i<vert.count;i++){ const x=vert.getX(i), z=vert.getZ(i);
+      const nx=(x/wMeters+0.5)*10, nz=(z/hMeters+0.5)*10;
+      const y=Perlin.noise(nx*noiseScale*100, nz*noiseScale*100)*amp; vert.setY(i,y);
+    }
+    plane.computeVertexNormals();
+    function terrainHeightAt(x,z){
+      const nx=(x/wMeters+0.5)*10;
+      const nz=(z/hMeters+0.5)*10;
+      return Perlin.noise(nx*noiseScale*100, nz*noiseScale*100)*amp;
+    }
+    terrainMesh=new THREE.Mesh(plane,new THREE.MeshStandardMaterial({color:0x0c1222,roughness:0.95,metalness:0.0}));
+    scene.add(terrainMesh);
+
+    function polygonToShape(coords){
+      const pts=[]; for(const c of coords){ const [x,y]=project(c[0],c[1]); pts.push(new THREE.Vector2(x-ox,y-oy)); }
+      return new THREE.Shape(pts.map(p=>new THREE.Vector2(p.x,p.y)));
+    }
+
+    const greenMat=new THREE.MeshStandardMaterial({color:0x42b883,roughness:0.95,metalness:0,transparent:true,opacity:0.6,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1});
+    for(const f of geoG.features){ if(f.geometry.type!=='Polygon') continue;
+      const geom=new THREE.ShapeGeometry(polygonToShape(f.geometry.coordinates[0])); geom.rotateX(-Math.PI/2);
+      const posG=geom.attributes.position;
+      for(let i=0;i<posG.count;i++){const x=posG.getX(i), z=posG.getZ(i); posG.setY(i, terrainHeightAt(x,z)+0.012);} geom.computeVertexNormals();
+      const mesh=new THREE.Mesh(geom,greenMat); mesh.renderOrder=2; greenGroup.add(mesh);
+    }
+
+    const waterMat=new THREE.MeshStandardMaterial({color:0x3da5ff,roughness:0.9,metalness:0,transparent:true,opacity:0.7,polygonOffset:true,polygonOffsetFactor:-1,polygonOffsetUnits:-1});
+    for(const f of geoW.features){ if(f.geometry.type!=='Polygon') continue;
+      const geom=new THREE.ShapeGeometry(polygonToShape(f.geometry.coordinates[0])); geom.rotateX(-Math.PI/2);
+      const posW=geom.attributes.position;
+      for(let i=0;i<posW.count;i++){const x=posW.getX(i), z=posW.getZ(i); posW.setY(i, terrainHeightAt(x,z)+0.006);} geom.computeVertexNormals();
+      const mesh=new THREE.Mesh(geom,waterMat); mesh.renderOrder=1; waterGroup.add(mesh);
+    }
+
+    for(const f of geoB.features){ if(f.geometry.type!=='Polygon') continue;
+      const tags=f.properties||{}; let h=8;
+      if(tags.height){ const m=String(tags.height).match(/([\\d.]+)/); if(m) h=parseFloat(m[1]); }
+      else if(tags['building:levels']){ const lv=parseFloat(tags['building:levels']); if(!isNaN(lv)) h=Math.max(3, lv*3.2); }
+      const shape=polygonToShape(f.geometry.coordinates[0]); if(shape.getLength()<2) continue;
+      const geom=new THREE.ExtrudeGeometry(shape,{depth:h, bevelEnabled:false}); geom.rotateX(-Math.PI/2);
+      const mesh=new THREE.Mesh(geom,new THREE.MeshStandardMaterial({color:randGray(f.id||Math.random()),roughness:0.9,metalness:0.05}));
+      geom.computeBoundingBox(); const bb=geom.boundingBox; const cx=(bb.min.x+bb.max.x)/2; const cz=(bb.min.z+bb.max.z)/2; mesh.position.y=terrainHeightAt(cx,cz)+0.02; mesh.renderOrder=4; buildingGroup.add(mesh);
+    }
+
+    controls.target.set(0,0,0);
+    camera.position.set(0, Math.max(120, Math.max(wMeters,hMeters)*0.5), Math.max(wMeters,hMeters)*0.7);
+    camera.near=0.1; camera.far=Math.max(200000, Math.max(wMeters,hMeters)*10); camera.updateProjectionMatrix();
+  }
+
+  async function loadData(){
+    if(!bboxRect){ alert('Bitte zuerst ein Rechteck auf der Karte zeichnen.'); return; }
+    const b=bboxRect.getBounds(); const bbox=[b.getSouth(),b.getWest(),b.getNorth(),b.getEast()];
+    try{
+      statusEl.textContent='Hole Daten…';
+      const post=q=>fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:q,headers:{'Content-Type':'text/plain'}}).then(r=>r.json());
+      const [s,w,n,e]=bbox;
+      const bq=`[out:json][timeout:25];(way[\"building\"](${s},${w},${n},${e}););out tags geom;`;
+      const gq=`[out:json][timeout:25];(way[\"landuse\"~\"grass|forest|meadow|recreation_ground|village_green\"](${s},${w},${n},${e});way[\"leisure\"=\"park\"](${s},${w},${n},${e});way[\"natural\"=\"wood\"](${s},${w},${n},${e}););out tags geom;`;
+      const wq=`[out:json][timeout:25];(way[\"natural\"=\"water\"](${s},${w},${n},${e});way[\"waterway\"](${s},${w},${n},${e}););out tags geom;`;
+      const [B,G,W]=await Promise.all([post(bq),post(gq),post(wq)]);
+
+      const geoB=elementsToGeoJSON(B), geoG=elementsToGeoJSON(G), geoW=elementsToGeoJSON(W);
+      buildingsLayer.clearLayers().addData(geoB);
+      greenLayer.clearLayers().addData(geoG);
+      waterLayer.clearLayers().addData(geoW);
+
+      statusEl.textContent='Aktualisiere 3D…';
+      buildSceneFromData(geoB, geoG, geoW, bbox);
+      statusEl.textContent='Fertig.';
+    }catch(err){ console.error(err); statusEl.textContent='Fehler beim Laden der Daten.'; alert('Overpass-Problem oder zu großer Ausschnitt. Bitte kleiner wählen und erneut versuchen.'); }
+  }
+
+  document.getElementById('loadBtn').addEventListener('click', loadData);
+  loadData(); // Auto-Start für Gütersloh-BBox
+</script>
+
+</body>
+</html>
