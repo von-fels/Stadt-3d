@@ -11,7 +11,7 @@
 
 <style>
   :root{
-    --bg:#0f1115; --panel:#171a21; --muted:#9aa4b2; --text:#ecf0f1;
+    --bg:#0f0f0f; --panel:#171a21; --muted:#9aa4b2; --text:#ecf0f1;
     --green:#42b883; --water:#3da5ff; --bgray:#cfd6df;
   }
   *{box-sizing:border-box}
@@ -38,7 +38,7 @@
   <div id="map"></div>
   <div id="controls">
     <div class="pill">Ziehe ein Rechteck, um den Kartenausschnitt zu wählen. Danach „Daten laden“.</div>
-    <button id="loadBtn" class="btn">Daten laden & 3D aktualisieren</button>
+    <button id="loadBtn" class="btn">aktualisieren</button>
     <div id="status">Bereit.</div>
   </div>
   <div id="viewer"></div>
@@ -68,7 +68,7 @@
     const lat = (2 * Math.atan(Math.exp(y / R)) - Math.PI/2) * (180/Math.PI);
     return [lon, lat];
   }
-    
+
   // ---------------------- Minimal Perlin ----------------------
   const Perlin = (function(){
     const p = new Uint8Array(512);
@@ -108,7 +108,7 @@
   let isSelecting = false;
   let selectStart = null;
 
-  
+
   // Hilfsfunktion: macht aus Bounds ein Quadrat (Meter-basiert, zentriert)
   function toSquareBounds(bounds){
     const sw = bounds.getSouthWest();
@@ -124,7 +124,7 @@
     const [lng2,lat2] = unproject(x2s, y2s);
     return L.latLngBounds([lat1,lng1],[lat2,lng2]);
   }
-    
+
   // Begin drawing a new rectangle on mousedown (left click).
   map.on('mousedown', function(e) {
     if(e.originalEvent) { L.DomEvent.stop(e.originalEvent); }
